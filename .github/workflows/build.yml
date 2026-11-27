@@ -1,0 +1,19 @@
+name: Build Quest Vulkan Layer
+on: [push]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile ARM64 .so
+        run: |
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++ \
+            -shared -fPIC -O2 main.cpp -llog -landroid -ldl -o libVkLayer_custom.so
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quest-xr-hook
+          path: |
+            libVkLayer_custom.so
+            VkLayer_custom.json
