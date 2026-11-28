@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/system_properties.h>
@@ -12,7 +13,6 @@
 #define LOG_TAG "XRScaleHook"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-// Minimal OpenXR structs (no external OpenXR headers required)
 typedef int32_t XrResult;
 typedef uint64_t XrSpace;
 typedef int64_t XrTime;
@@ -35,9 +35,9 @@ struct XrSpaceLocation {
 };
 
 struct XrSpaceVelocity {
-    int32_t type; // XR_TYPE_SPACE_VELOCITY = 1000023000
+    int32_t type;
     void* next;
-    XrFlags64 velocityFlags; // 0x1 = LINEAR_VALID, 0x2 = ANGULAR_VALID
+    XrFlags64 velocityFlags;
     XrVector3f linearVelocity;
     XrVector3f angularVelocity;
 };
@@ -53,7 +53,6 @@ static float GetPropFloat(const char* name, float fallback) {
     return fallback;
 }
 
-// --- Minimal ARM64 Inline Hook for xrLocateSpace ---
 static uint8_t orig_bytes[16];
 static void* target_addr = nullptr;
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
@@ -81,15 +80,14 @@ static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time
     WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
 
     if (res >= 0 && location && space != baseSpace) {
-        // 1. Scale position (debug.xr.scale)
-        if (location->locationFlags & 0x4) {
+        // 0x2 = XR_SPACE_LOCATION_POSITION_VALID_BIT
+        if (location->locationFlags & 0x2) {
             float scale = GetPropFloat("debug.xr.scale", 1.0f);
             location->pose.position.x *= scale;
             location->pose.position.y *= scale;
             location->pose.position.z *= scale;
         }
 
-        // 2. Scale linear velocity if requested in next chain (debug.xr.vel)
         float velScale = GetPropFloat("debug.xr.vel", 1.0f);
         if (velScale != 1.0f) {
             auto* nextStruct = (XrBaseOutStructure*)location->next;
@@ -110,10 +108,10 @@ static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time
     return res;
 }
 
-static void TryInstallHook() {
-    if (is_hooked) return;
+static bool TryInstallHook() {
+    if (is_hooked) return true;
     void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
-    if (!oxr) return;
+    if (!oxr) return false;
 
     target_addr = dlsym(oxr, "xrLocateSpace");
     if (target_addr) {
@@ -122,29 +120,64 @@ static void TryInstallHook() {
         WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
         is_hooked = true;
         LOGI("Successfully hooked xrLocateSpace at %p!", target_addr);
+        return true;
     }
+    return false;
+}
+
+static void* HookWaitThread(void*) {
+    for (int i = 0; i < 100; ++i) {
+        if (TryInstallHook()) break;
+        usleep(100000); // 100ms
+    }
+    return nullptr;
 }
 
 __attribute__((constructor))
 static void OnLibraryLoaded() {
     LOGI("Vulkan layer loaded!");
-    TryInstallHook();
+    if (!TryInstallHook()) {
+        pthread_t tid;
+        pthread_create(&tid, nullptr, HookWaitThread, nullptr);
+        pthread_detach(tid);
+    }
 }
 
-// --- Minimal Vulkan Layer Pass-Through Exports ---
 static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
 static PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
 
 extern "C" {
 
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
+    if (pPropertyCount) *pPropertyCount = 1;
+    if (pProperties) {
+        std::memset(pProperties, 0, sizeof(VkLayerProperties));
+        std::strncpy(pProperties->layerName, "VK_LAYER_CUSTOM_hook", VK_MAX_EXTENSION_NAME_SIZE);
+        pProperties->specVersion = VK_MAKE_VERSION(1, 1, 0);
+        pProperties->implementationVersion = 1;
+        std::strncpy(pProperties->description, "Custom OpenXR Pose Scale Hook Layer", VK_MAX_DESCRIPTION_SIZE);
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+    if (pLayerName && std::strcmp(pLayerName, "VK_LAYER_CUSTOM_hook") == 0) {
+        if (pPropertyCount) *pPropertyCount = 0;
+        return VK_SUCCESS;
+    }
+    return VK_ERROR_LAYER_NOT_PRESENT;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
-    if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     return next_gdpa ? next_gdpa(dev, pName) : nullptr;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
-    if (strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
-    if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
+    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
+    if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
+    if (std::strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
     return next_gipa ? next_gipa(inst, pName) : nullptr;
 }
 
