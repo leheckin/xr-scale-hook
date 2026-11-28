@@ -53,34 +53,22 @@ static float GetPropFloat(const char* name, float fallback) {
     return fallback;
 }
 
-static uint8_t orig_bytes[16];
-static void* target_addr = nullptr;
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
 static bool is_hooked = false;
-
-static void PatchMemory(void* addr, const void* data, size_t size) {
-    uintptr_t page_size = sysconf(_SC_PAGESIZE);
-    uintptr_t page_start = (uintptr_t)addr & ~(page_size - 1);
-    mprotect((void*)page_start, page_size * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
-    std::memcpy(addr, data, size);
-    __builtin___clear_cache((char*)addr, (char*)addr + size);
-}
 
 static void WriteAbsJump(void* dst, void* target) {
     uint32_t code[4];
     code[0] = 0x58000050; // ldr x16, #8
     code[1] = 0xD61F0200; // br x16
     std::memcpy(&code[2], &target, sizeof(void*));
-    PatchMemory(dst, code, sizeof(code));
+    std::memcpy(dst, code, sizeof(code));
+    __builtin___clear_cache((char*)dst, (char*)dst + sizeof(code));
 }
 
 static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLocation* location) {
-    PatchMemory(target_addr, orig_bytes, sizeof(orig_bytes));
     XrResult res = orig_xrLocateSpace(space, baseSpace, time, location);
-    WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
 
     if (res >= 0 && location && space != baseSpace) {
-        // 0x2 = XR_SPACE_LOCATION_POSITION_VALID_BIT
         if (location->locationFlags & 0x2) {
             float scale = GetPropFloat("debug.xr.scale", 1.0f);
             location->pose.position.x *= scale;
@@ -113,22 +101,30 @@ static bool TryInstallHook() {
     void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
     if (!oxr) return false;
 
-    target_addr = dlsym(oxr, "xrLocateSpace");
-    if (target_addr) {
-        orig_xrLocateSpace = (PFN_xrLocateSpace)target_addr;
-        std::memcpy(orig_bytes, target_addr, sizeof(orig_bytes));
-        WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
-        is_hooked = true;
-        LOGI("Successfully hooked xrLocateSpace at %p!", target_addr);
-        return true;
-    }
-    return false;
+    void* target_addr = dlsym(oxr, "xrLocateSpace");
+    if (!target_addr) return false;
+
+    uintptr_t page_size = sysconf(_SC_PAGESIZE);
+    uint8_t* tramp = (uint8_t*)mmap(nullptr, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return false;
+
+    std::memcpy(tramp, target_addr, 16);
+    WriteAbsJump(tramp + 16, (uint8_t*)target_addr + 16);
+    orig_xrLocateSpace = (PFN_xrLocateSpace)tramp;
+
+    uintptr_t page_start = (uintptr_t)target_addr & ~(page_size - 1);
+    mprotect((void*)page_start, page_size * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
+    WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
+
+    is_hooked = true;
+    LOGI("Successfully hooked xrLocateSpace with trampoline at %p!", tramp);
+    return true;
 }
 
 static void* HookWaitThread(void*) {
     for (int i = 0; i < 100; ++i) {
         if (TryInstallHook()) break;
-        usleep(100000); // 100ms
+        usleep(100000);
     }
     return nullptr;
 }
