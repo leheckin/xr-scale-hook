@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <elf.h>
 #include <link.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
@@ -13,35 +14,40 @@
 #define LOG_TAG "XRScaleHook"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-typedef int32_t XrResult;
-typedef uint64_t XrSpace;
-typedef uint64_t XrInstance;
-typedef int64_t XrTime;
-typedef uint64_t XrFlags64;
-typedef void (*PFN_xrVoidFunction)(void);
+struct ovrVector3f { float x, y, z; };
+struct ovrQuatf { float x, y, z, w; };
+struct ovrPosef { ovrQuatf Orientation; ovrVector3f Position; };
 
-struct XrQuaternionf { float x, y, z, w; };
-struct XrVector3f { float x, y, z; };
-struct XrPosef { XrQuaternionf orientation; XrVector3f position; };
-struct XrBaseOutStructure { int32_t type; XrBaseOutStructure* next; };
-
-struct XrSpaceLocation {
-    int32_t type;
-    void* next;
-    XrFlags64 locationFlags;
-    XrPosef pose;
+struct ovrRigidBodyPosef {
+    ovrPosef Pose;
+    ovrVector3f AngularVelocity;
+    ovrVector3f LinearVelocity;
+    ovrVector3f AngularAcceleration;
+    ovrVector3f LinearAcceleration;
+    double TimeInSeconds;
+    double PredictionInSeconds;
 };
 
-struct XrSpaceVelocity {
-    int32_t type;
-    void* next;
-    XrFlags64 velocityFlags;
-    XrVector3f linearVelocity;
-    XrVector3f angularVelocity;
+struct ovrTracking {
+    unsigned int Status;
+    uint32_t _pad;
+    ovrRigidBodyPosef HeadPose;
 };
 
-typedef XrResult (*PFN_xrLocateSpace)(XrSpace, XrSpace, XrTime, XrSpaceLocation*);
-typedef XrResult (*PFN_xrGetInstanceProcAddr)(XrInstance, const char*, PFN_xrVoidFunction*);
+struct ovrMatrix4f { float M; };
+
+struct ovrTracking2 {
+    unsigned int Status;
+    uint32_t _pad;
+    ovrRigidBodyPosef HeadPose;
+    struct {
+        ovrMatrix4f ProjectionMatrix;
+        ovrMatrix4f ViewMatrix;
+    } Eye;
+};
+
+typedef ovrTracking2 (*PFN_vrapi_GetPredictedTracking2)(void* ovr, double absTimeInSeconds);
+typedef int (*PFN_vrapi_GetInputTrackingState)(void* ovr, double absTimeInSeconds, uint32_t deviceID, ovrTracking* tracking);
 
 static float GetPropFloat(const char* name, float fallback) {
     char prop[PROP_VALUE_MAX] = {0};
@@ -52,98 +58,146 @@ static float GetPropFloat(const char* name, float fallback) {
     return fallback;
 }
 
-static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
-static bool oxr_patched = false;
-static bool logged_active = false;
+static void ScaleRigidBody(ovrRigidBodyPosef& rb, float posScale, float velScale) {
+    rb.Pose.Position.x *= posScale;
+    rb.Pose.Position.y *= posScale;
+    rb.Pose.Position.z *= posScale;
+    rb.LinearVelocity.x *= velScale;
+    rb.LinearVelocity.y *= velScale;
+    rb.LinearVelocity.z *= velScale;
+}
 
-static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLocation* location) {
-    if (!logged_active) {
-        logged_active = true;
-        LOGI("ACTIVE: Hook_xrLocateSpace is running every frame!");
+static PFN_vrapi_GetPredictedTracking2 orig_GetPredictedTracking2 = nullptr;
+static PFN_vrapi_GetInputTrackingState orig_GetInputTrackingState = nullptr;
+
+static bool vrapi_patched = false;
+static bool logged_head = false;
+static bool logged_ctrl = false;
+
+static ovrTracking2 Hook_vrapi_GetPredictedTracking2(void* ovr, double absTime) {
+    ovrTracking2 tr = orig_GetPredictedTracking2(ovr, absTime);
+    if (!logged_head) {
+        logged_head = true;
+        LOGI("ACTIVE: Hook_vrapi_GetPredictedTracking2 (head) running!");
     }
+    float scale = GetPropFloat("debug.xr.scale", 1.0f);
+    float vel = GetPropFloat("debug.xr.vel", 1.0f);
+    ScaleRigidBody(tr.HeadPose, scale, vel);
+    return tr;
+}
 
-    XrResult res = orig_xrLocateSpace(space, baseSpace, time, location);
-    if (res >= 0 && location && space != baseSpace) {
-        if (location->locationFlags & 0x2) {
-            float scale = GetPropFloat("debug.xr.scale", 1.0f);
-            location->pose.position.x *= scale;
-            location->pose.position.y *= scale;
-            location->pose.position.z *= scale;
+static int Hook_vrapi_GetInputTrackingState(void* ovr, double absTime, uint32_t deviceID, ovrTracking* tracking) {
+    int res = orig_GetInputTrackingState(ovr, absTime, deviceID, tracking);
+    if (res >= 0 && tracking) {
+        if (!logged_ctrl) {
+            logged_ctrl = true;
+            LOGI("ACTIVE: Hook_vrapi_GetInputTrackingState (controllers) running!");
         }
-
-        float velScale = GetPropFloat("debug.xr.vel", 1.0f);
-        if (velScale != 1.0f) {
-            auto* nextStruct = (XrBaseOutStructure*)location->next;
-            while (nextStruct) {
-                if (nextStruct->type == 1000023000) {
-                    auto* vel = (XrSpaceVelocity*)nextStruct;
-                    if (vel->velocityFlags & 0x1) {
-                        vel->linearVelocity.x *= velScale;
-                        vel->linearVelocity.y *= velScale;
-                        vel->linearVelocity.z *= velScale;
-                    }
-                    break;
-                }
-                nextStruct = nextStruct->next;
-            }
-        }
+        float scale = GetPropFloat("debug.xr.scale", 1.0f);
+        float vel = GetPropFloat("debug.xr.vel", 1.0f);
+        ScaleRigidBody(tracking->HeadPose, scale, vel);
     }
     return res;
 }
-struct PtrSwap {
-    void* old_fn;
-    void* new_fn;
-    int count;
+struct VrApiTargets {
+    void* old_pt2;
+    void* new_pt2;
+    void* old_inp;
+    void* new_inp;
+    int hits;
 };
 
-static int ScanWritableOvrCallback(struct dl_phdr_info* info, size_t, void* data) {
+static int PatchOvrVrApiCallback(struct dl_phdr_info* info, size_t, void* data) {
     if (!info->dlpi_name) return 0;
-    // Target libOVRPlugin.so, libOculusXRPlugin.so, and libopenxr_loader.so
-    if (!std::strstr(info->dlpi_name, "OVRPlugin") &&
-        !std::strstr(info->dlpi_name, "OculusXR") &&
-        !std::strstr(info->dlpi_name, "openxr")) {
-        return 0;
+    // ONLY touch OVRPlugin — never system libs!
+    if (!std::strstr(info->dlpi_name, "OVRPlugin")) return 0;
+
+    auto* t = (VrApiTargets*)data;
+    uintptr_t page_size = sysconf(_SC_PAGESIZE);
+
+    // 1. Scan ELF GOT / PLT relocations
+    const ElfW(Dyn)* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (dyn) {
+        uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
+        for (; dyn->d_tag != DT_NULL; ++dyn) {
+            if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
+            else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
+            else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
+            else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
+        }
+        auto scan_rela = [&](uintptr_t addr, size_t sz) {
+            if (!addr || !sz) return;
+            auto* entries = (ElfW(Rela)*)addr;
+            size_t count = sz / sizeof(ElfW(Rela));
+            for (size_t i = 0; i < count; ++i) {
+                void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
+                void* cur = *slot;
+                void* rep = nullptr;
+                if (t->old_pt2 && cur == t->old_pt2) rep = t->new_pt2;
+                else if (t->old_inp && cur == t->old_inp) rep = t->new_inp;
+                if (rep) {
+                    uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
+                    mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
+                    *slot = rep;
+                    t->hits++;
+                }
+            }
+        };
+        scan_rela(jmprel, pltrelsz);
+        scan_rela(rela, relasz);
     }
 
-    auto* swap = (PtrSwap*)data;
+    // 2. Also scan OVRPlugin's already-writable .data/.bss segments (if resolved via dlsym)
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         const ElfW(Phdr)& ph = info->dlpi_phdr[i];
         if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W)) {
-            uintptr_t start = info->dlpi_addr + ph.p_vaddr;
-            uintptr_t end = start + ph.p_memsz;
-            start = (start + 7) & ~((uintptr_t)7);
+            uintptr_t start = (info->dlpi_addr + ph.p_vaddr + 7) & ~((uintptr_t)7);
+            uintptr_t end = info->dlpi_addr + ph.p_vaddr + ph.p_memsz;
             for (uintptr_t addr = start; addr + sizeof(void*) <= end; addr += sizeof(void*)) {
                 void** slot = (void**)addr;
-                if (*slot == swap->old_fn) {
-                    *slot = swap->new_fn;
-                    swap->count++;
-                }
+                void* cur = *slot;
+                if (t->old_pt2 && cur == t->old_pt2) { *slot = t->new_pt2; t->hits++; }
+                else if (t->old_inp && cur == t->old_inp) { *slot = t->new_inp; t->hits++; }
             }
         }
     }
     return 0;
 }
 
-static void TryPatchOvrOpenXR() {
-    if (oxr_patched) return;
-    void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
-    if (!oxr) return;
+static void TryPatchVrApi() {
+    if (vrapi_patched) return;
+    void* vrapi = dlopen("libvrapi.so", RTLD_NOLOAD);
+    if (!vrapi) return;
 
-    void* real_locate = dlsym(oxr, "xrLocateSpace");
-    if (!real_locate || real_locate == (void*)Hook_xrLocateSpace) return;
+    void* fn_pt2 = dlsym(vrapi, "vrapi_GetPredictedTracking2");
+    void* fn_inp = dlsym(vrapi, "vrapi_GetInputTrackingState");
+    if (!fn_pt2 && !fn_inp) return;
 
-    orig_xrLocateSpace = (PFN_xrLocateSpace)real_locate;
-    PtrSwap swap{ real_locate, (void*)Hook_xrLocateSpace, 0 };
-    dl_iterate_phdr(ScanWritableOvrCallback, &swap);
-    if (swap.count > 0) {
-        oxr_patched = true;
-        LOGI("Swapped %d xrLocateSpace pointer(s) in OVRPlugin/OpenXR!", swap.count);
+    orig_GetPredictedTracking2 = (PFN_vrapi_GetPredictedTracking2)fn_pt2;
+    orig_GetInputTrackingState = (PFN_vrapi_GetInputTrackingState)fn_inp;
+
+    VrApiTargets targets{
+        fn_pt2, (void*)Hook_vrapi_GetPredictedTracking2,
+        fn_inp, (void*)Hook_vrapi_GetInputTrackingState,
+        0
+    };
+    dl_iterate_phdr(PatchOvrVrApiCallback, &targets);
+    if (targets.hits > 0) {
+        vrapi_patched = true;
+        LOGI("Patched %d VrApi tracking slot(s) in libOVRPlugin.so!", targets.hits);
     }
 }
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
     dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
     LOGI("Vulkan layer loaded and pinned!");
+    TryPatchVrApi();
 }
 
 static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
@@ -153,7 +207,7 @@ static PFN_vkQueuePresentKHR next_QueuePresentKHR = nullptr;
 extern "C" {
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
-    if (!oxr_patched) TryPatchOvrOpenXR();
+    if (!vrapi_patched) TryPatchVrApi();
     return next_QueuePresentKHR(queue, pPresentInfo);
 }
 
@@ -164,7 +218,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPro
         std::strncpy(pProperties->layerName, "VK_LAYER_CUSTOM_hook", VK_MAX_EXTENSION_NAME_SIZE);
         pProperties->specVersion = VK_MAKE_VERSION(1, 1, 0);
         pProperties->implementationVersion = 1;
-        std::strncpy(pProperties->description, "Custom OpenXR Pose Scale Hook Layer", VK_MAX_DESCRIPTION_SIZE);
+        std::strncpy(pProperties->description, "Custom VrApi Pose Scale Hook Layer", VK_MAX_DESCRIPTION_SIZE);
     }
     return VK_SUCCESS;
 }
@@ -178,7 +232,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
-    if (!oxr_patched) TryPatchOvrOpenXR();
+    if (!vrapi_patched) TryPatchVrApi();
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0 && next_gdpa) {
         next_QueuePresentKHR = (PFN_vkQueuePresentKHR)next_gdpa(dev, pName);
@@ -188,7 +242,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
-    if (!oxr_patched) TryPatchOvrOpenXR();
+    if (!vrapi_patched) TryPatchVrApi();
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
@@ -197,7 +251,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAdd
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
-    if (!oxr_patched) TryPatchOvrOpenXR();
+    if (!vrapi_patched) TryPatchVrApi();
     auto* chain = (VkLayerInstanceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerInstanceCreateInfo*)chain->pNext;
@@ -213,7 +267,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCre
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    if (!oxr_patched) TryPatchOvrOpenXR();
+    if (!vrapi_patched) TryPatchVrApi();
     auto* chain = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerDeviceCreateInfo*)chain->pNext;
