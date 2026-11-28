@@ -104,11 +104,13 @@ static XrResult Hook_xrGetInstanceProcAddr(XrInstance instance, const char* name
     return res;
 }
 
-// Pure GOT/PLT pointer swap across loaded modules (zero assembly / zero mmap)
+struct GotTarget {
+    void* old_fn;
+    void* new_fn;
+};
+
 static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
-    void** targets = (void**)data;
-    void* old_fn = targets;
-    void* new_fn = targets;
+    auto* targets = (GotTarget*)data;
 
     const ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
@@ -134,10 +136,10 @@ static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
         size_t count = sz / sizeof(ElfW(Rela));
         for (size_t i = 0; i < count; ++i) {
             void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
-            if (*slot == old_fn) {
+            if (*slot == targets->old_fn) {
                 uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
                 mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
-                *slot = new_fn;
+                *slot = targets->new_fn;
                 is_hooked = true;
             }
         }
@@ -156,8 +158,8 @@ static void TryInstallHook() {
     void* pfn = dlsym(oxr, "xrGetInstanceProcAddr");
     if (pfn && pfn != (void*)Hook_xrGetInstanceProcAddr) {
         orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)pfn;
-        void* targets = { pfn, (void*)Hook_xrGetInstanceProcAddr };
-        dl_iterate_phdr(PatchGotCallback, targets);
+        GotTarget targets{ pfn, (void*)Hook_xrGetInstanceProcAddr };
+        dl_iterate_phdr(PatchGotCallback, &targets);
         if (is_hooked) {
             LOGI("Successfully hooked xrGetInstanceProcAddr in GOT!");
         }
@@ -166,7 +168,6 @@ static void TryInstallHook() {
 
 __attribute__((constructor))
 static void OnLibraryLoaded() {
-    // Pin this library in memory so Vulkan loader unloading never unmaps our code
     dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
     LOGI("Vulkan layer loaded and pinned!");
     TryInstallHook();
