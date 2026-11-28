@@ -34,16 +34,24 @@ struct ovrTracking {
     ovrRigidBodyPosef HeadPose;
 };
 
-struct ovrMatrix4f { float M; };
+struct ovrMatrix4f {
+    float m0, m1, m2, m3;
+    float m4, m5, m6, m7;
+    float m8, m9, m10, m11;
+    float m12, m13, m14, m15;
+};
+
+struct ovrEyeTracking {
+    ovrMatrix4f ProjectionMatrix;
+    ovrMatrix4f ViewMatrix;
+};
 
 struct ovrTracking2 {
     unsigned int Status;
     uint32_t _pad;
     ovrRigidBodyPosef HeadPose;
-    struct {
-        ovrMatrix4f ProjectionMatrix;
-        ovrMatrix4f ViewMatrix;
-    } Eye;
+    ovrEyeTracking Eye0;
+    ovrEyeTracking Eye1;
 };
 
 typedef ovrTracking2 (*PFN_vrapi_GetPredictedTracking2)(void* ovr, double absTimeInSeconds);
@@ -109,13 +117,9 @@ struct VrApiTargets {
 
 static int PatchOvrVrApiCallback(struct dl_phdr_info* info, size_t, void* data) {
     if (!info->dlpi_name) return 0;
-    // ONLY touch OVRPlugin — never system libs!
     if (!std::strstr(info->dlpi_name, "OVRPlugin")) return 0;
 
     auto* t = (VrApiTargets*)data;
-    uintptr_t page_size = sysconf(_SC_PAGESIZE);
-
-    // 1. Scan ELF GOT / PLT relocations
     const ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
@@ -123,50 +127,40 @@ static int PatchOvrVrApiCallback(struct dl_phdr_info* info, size_t, void* data) 
             break;
         }
     }
-    if (dyn) {
-        uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
-        for (; dyn->d_tag != DT_NULL; ++dyn) {
-            if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
-            else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
-            else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
-            else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
-        }
-        auto scan_rela = [&](uintptr_t addr, size_t sz) {
-            if (!addr || !sz) return;
-            auto* entries = (ElfW(Rela)*)addr;
-            size_t count = sz / sizeof(ElfW(Rela));
-            for (size_t i = 0; i < count; ++i) {
-                void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
-                void* cur = *slot;
-                void* rep = nullptr;
-                if (t->old_pt2 && cur == t->old_pt2) rep = t->new_pt2;
-                else if (t->old_inp && cur == t->old_inp) rep = t->new_inp;
-                if (rep) {
-                    uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
-                    mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
-                    *slot = rep;
-                    t->hits++;
-                }
-            }
-        };
-        scan_rela(jmprel, pltrelsz);
-        scan_rela(rela, relasz);
+    if (!dyn) return 0;
+
+    uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
+        else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
+        else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
+        else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
     }
 
-    // 2. Also scan OVRPlugin's already-writable .data/.bss segments (if resolved via dlsym)
-    for (int i = 0; i < info->dlpi_phnum; ++i) {
-        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
-        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W)) {
-            uintptr_t start = (info->dlpi_addr + ph.p_vaddr + 7) & ~((uintptr_t)7);
-            uintptr_t end = info->dlpi_addr + ph.p_vaddr + ph.p_memsz;
-            for (uintptr_t addr = start; addr + sizeof(void*) <= end; addr += sizeof(void*)) {
-                void** slot = (void**)addr;
-                void* cur = *slot;
-                if (t->old_pt2 && cur == t->old_pt2) { *slot = t->new_pt2; t->hits++; }
-                else if (t->old_inp && cur == t->old_inp) { *slot = t->new_inp; t->hits++; }
+    uintptr_t page_size = sysconf(_SC_PAGESIZE);
+    auto scan_rela = [&](uintptr_t offset, size_t sz) {
+        if (!offset || !sz) return;
+        // Android linker stores DT_JMPREL / DT_RELA as relative offsets from dlpi_addr!
+        uintptr_t base_rela = (offset < info->dlpi_addr) ? (info->dlpi_addr + offset) : offset;
+        auto* entries = (ElfW(Rela)*)base_rela;
+        size_t count = sz / sizeof(ElfW(Rela));
+        for (size_t i = 0; i < count; ++i) {
+            void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
+            void* cur = *slot;
+            void* rep = nullptr;
+            if (t->old_pt2 && cur == t->old_pt2) rep = t->new_pt2;
+            else if (t->old_inp && cur == t->old_inp) rep = t->new_inp;
+            if (rep) {
+                uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
+                mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
+                *slot = rep;
+                t->hits++;
             }
         }
-    }
+    };
+
+    scan_rela(jmprel, pltrelsz);
+    scan_rela(rela, relasz);
     return 0;
 }
 
@@ -190,7 +184,7 @@ static void TryPatchVrApi() {
     dl_iterate_phdr(PatchOvrVrApiCallback, &targets);
     if (targets.hits > 0) {
         vrapi_patched = true;
-        LOGI("Patched %d VrApi tracking slot(s) in libOVRPlugin.so!", targets.hits);
+        LOGI("Patched %d VrApi GOT slot(s) in libOVRPlugin.so!", targets.hits);
     }
 }
 
