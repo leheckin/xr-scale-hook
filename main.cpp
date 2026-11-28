@@ -2,7 +2,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
-#include <pthread.h>
+#include <elf.h>
+#include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/system_properties.h>
@@ -15,8 +16,10 @@
 
 typedef int32_t XrResult;
 typedef uint64_t XrSpace;
+typedef uint64_t XrInstance;
 typedef int64_t XrTime;
 typedef uint64_t XrFlags64;
+typedef void (*PFN_xrVoidFunction)(void);
 
 struct XrQuaternionf { float x, y, z, w; };
 struct XrVector3f { float x, y, z; };
@@ -43,6 +46,7 @@ struct XrSpaceVelocity {
 };
 
 typedef XrResult (*PFN_xrLocateSpace)(XrSpace, XrSpace, XrTime, XrSpaceLocation*);
+typedef XrResult (*PFN_xrGetInstanceProcAddr)(XrInstance, const char*, PFN_xrVoidFunction*);
 
 static float GetPropFloat(const char* name, float fallback) {
     char prop[PROP_VALUE_MAX] = {0};
@@ -54,16 +58,8 @@ static float GetPropFloat(const char* name, float fallback) {
 }
 
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
+static PFN_xrGetInstanceProcAddr orig_xrGetInstanceProcAddr = nullptr;
 static bool is_hooked = false;
-
-static void WriteAbsJump(void* dst, void* target) {
-    uint32_t code[4];
-    code[0] = 0x58000050; // ldr x16, #8
-    code[1] = 0xD61F0200; // br x16
-    std::memcpy(&code[2], &target, sizeof(void*));
-    std::memcpy(dst, code, sizeof(code));
-    __builtin___clear_cache((char*)dst, (char*)dst + sizeof(code));
-}
 
 static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLocation* location) {
     XrResult res = orig_xrLocateSpace(space, baseSpace, time, location);
@@ -96,47 +92,84 @@ static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time
     return res;
 }
 
-static bool TryInstallHook() {
-    if (is_hooked) return true;
-    void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
-    if (!oxr) return false;
-
-    void* target_addr = dlsym(oxr, "xrLocateSpace");
-    if (!target_addr) return false;
-
-    uintptr_t page_size = sysconf(_SC_PAGESIZE);
-    uint8_t* tramp = (uint8_t*)mmap(nullptr, page_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (tramp == MAP_FAILED) return false;
-
-    std::memcpy(tramp, target_addr, 16);
-    WriteAbsJump(tramp + 16, (uint8_t*)target_addr + 16);
-    orig_xrLocateSpace = (PFN_xrLocateSpace)tramp;
-
-    uintptr_t page_start = (uintptr_t)target_addr & ~(page_size - 1);
-    mprotect((void*)page_start, page_size * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
-    WriteAbsJump(target_addr, (void*)Hook_xrLocateSpace);
-
-    is_hooked = true;
-    LOGI("Successfully hooked xrLocateSpace with trampoline at %p!", tramp);
-    return true;
+static XrResult Hook_xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
+    XrResult res = orig_xrGetInstanceProcAddr(instance, name, function);
+    if (res >= 0 && name && function && *function) {
+        if (std::strcmp(name, "xrLocateSpace") == 0) {
+            orig_xrLocateSpace = (PFN_xrLocateSpace)(*function);
+            *function = (PFN_xrVoidFunction)Hook_xrLocateSpace;
+            LOGI("Hooked xrLocateSpace via xrGetInstanceProcAddr!");
+        }
+    }
+    return res;
 }
 
-static void* HookWaitThread(void*) {
-    for (int i = 0; i < 100; ++i) {
-        if (TryInstallHook()) break;
-        usleep(100000);
+// Pure GOT/PLT pointer swap across loaded modules (zero assembly / zero mmap)
+static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
+    void** targets = (void**)data;
+    void* old_fn = targets;
+    void* new_fn = targets;
+
+    const ElfW(Dyn)* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
     }
-    return nullptr;
+    if (!dyn) return 0;
+
+    uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
+        else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
+        else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
+        else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
+    }
+
+    uintptr_t page_size = sysconf(_SC_PAGESIZE);
+    auto scan_rela = [&](uintptr_t addr, size_t sz) {
+        if (!addr || !sz) return;
+        auto* entries = (ElfW(Rela)*)addr;
+        size_t count = sz / sizeof(ElfW(Rela));
+        for (size_t i = 0; i < count; ++i) {
+            void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
+            if (*slot == old_fn) {
+                uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
+                mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
+                *slot = new_fn;
+                is_hooked = true;
+            }
+        }
+    };
+
+    scan_rela(jmprel, pltrelsz);
+    scan_rela(rela, relasz);
+    return 0;
+}
+
+static void TryInstallHook() {
+    if (is_hooked) return;
+    void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
+    if (!oxr) return;
+
+    void* pfn = dlsym(oxr, "xrGetInstanceProcAddr");
+    if (pfn && pfn != (void*)Hook_xrGetInstanceProcAddr) {
+        orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)pfn;
+        void* targets = { pfn, (void*)Hook_xrGetInstanceProcAddr };
+        dl_iterate_phdr(PatchGotCallback, targets);
+        if (is_hooked) {
+            LOGI("Successfully hooked xrGetInstanceProcAddr in GOT!");
+        }
+    }
 }
 
 __attribute__((constructor))
 static void OnLibraryLoaded() {
-    LOGI("Vulkan layer loaded!");
-    if (!TryInstallHook()) {
-        pthread_t tid;
-        pthread_create(&tid, nullptr, HookWaitThread, nullptr);
-        pthread_detach(tid);
-    }
+    // Pin this library in memory so Vulkan loader unloading never unmaps our code
+    dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
+    LOGI("Vulkan layer loaded and pinned!");
+    TryInstallHook();
 }
 
 static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
@@ -165,11 +198,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
+    TryInstallHook();
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     return next_gdpa ? next_gdpa(dev, pName) : nullptr;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
+    TryInstallHook();
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
@@ -189,6 +224,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCre
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
+    TryInstallHook();
     auto* chain = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
     while (chain && (chain->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO || chain->function != VK_LAYER_LINK_INFO))
         chain = (VkLayerDeviceCreateInfo*)chain->pNext;
