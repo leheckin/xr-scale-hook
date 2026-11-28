@@ -43,7 +43,6 @@ struct XrSpaceVelocity {
 
 typedef XrResult (*PFN_xrLocateSpace)(XrSpace, XrSpace, XrTime, XrSpaceLocation*);
 typedef XrResult (*PFN_xrGetInstanceProcAddr)(XrInstance, const char*, PFN_xrVoidFunction*);
-typedef void* (*PFN_dlsym)(void*, const char*);
 
 static float GetPropFloat(const char* name, float fallback) {
     char prop[PROP_VALUE_MAX] = {0};
@@ -56,8 +55,7 @@ static float GetPropFloat(const char* name, float fallback) {
 
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
 static PFN_xrGetInstanceProcAddr orig_xrGetInstanceProcAddr = nullptr;
-static PFN_dlsym orig_dlsym = nullptr;
-static bool got_patched = false;
+static bool unity_oxr_patched = false;
 static bool logged_active = false;
 
 static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLocation* location) {
@@ -98,7 +96,7 @@ static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time
 static XrResult Hook_xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
     XrResult res = orig_xrGetInstanceProcAddr(instance, name, function);
     if (res >= 0 && name && function && *function) {
-        if (std::strcmp(name, "xrLocateSpace") == 0) {
+        if (std::strcmp(name, "xrLocateSpace") == 0 && *function != (PFN_xrVoidFunction)Hook_xrLocateSpace) {
             orig_xrLocateSpace = (PFN_xrLocateSpace)(*function);
             *function = (PFN_xrVoidFunction)Hook_xrLocateSpace;
             LOGI("Intercepted xrLocateSpace via xrGetInstanceProcAddr!");
@@ -106,33 +104,22 @@ static XrResult Hook_xrGetInstanceProcAddr(XrInstance instance, const char* name
     }
     return res;
 }
-
-static void* Hook_dlsym(void* handle, const char* symbol) {
-    void* res = orig_dlsym(handle, symbol);
-    if (res && symbol) {
-        if (std::strcmp(symbol, "xrGetInstanceProcAddr") == 0 && res != (void*)Hook_xrGetInstanceProcAddr) {
-            orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)res;
-            LOGI("Intercepted xrGetInstanceProcAddr via dlsym!");
-            return (void*)Hook_xrGetInstanceProcAddr;
-        }
-        if (std::strcmp(symbol, "xrLocateSpace") == 0 && res != (void*)Hook_xrLocateSpace) {
-            orig_xrLocateSpace = (PFN_xrLocateSpace)res;
-            LOGI("Intercepted xrLocateSpace via dlsym!");
-            return (void*)Hook_xrLocateSpace;
-        }
-    }
-    return res;
-}
-
 struct GotTarget {
     void* old_fn;
     void* new_fn;
+    bool hit;
 };
 
-static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
-    auto* targets = (GotTarget*)data;
-    if (!info->dlpi_name || std::strstr(info->dlpi_name, "libVkLayer_custom")) return 0;
+static int PatchUnityGotCallback(struct dl_phdr_info* info, size_t, void* data) {
+    if (!info->dlpi_name) return 0;
+    // ONLY touch UnityOpenXR or Unity libraries—never system libs!
+    if (!std::strstr(info->dlpi_name, "UnityOpenXR") &&
+        !std::strstr(info->dlpi_name, "libunity") &&
+        !std::strstr(info->dlpi_name, "libil2cpp")) {
+        return 0;
+    }
 
+    auto* target = (GotTarget*)data;
     const ElfW(Dyn)* dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
@@ -157,10 +144,11 @@ static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
         size_t count = sz / sizeof(ElfW(Rela));
         for (size_t i = 0; i < count; ++i) {
             void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
-            if (*slot == targets->old_fn) {
+            if (*slot == target->old_fn) {
                 uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
                 mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
-                *slot = targets->new_fn;
+                *slot = target->new_fn;
+                target->hit = true;
             }
         }
     };
@@ -170,35 +158,26 @@ static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
     return 0;
 }
 
-static void PatchAllModules() {
-    if (!orig_dlsym) {
-        orig_dlsym = (PFN_dlsym)dlsym(RTLD_DEFAULT, "dlsym");
-    }
-    if (orig_dlsym && orig_dlsym != Hook_dlsym) {
-        GotTarget dlsym_target{ (void*)orig_dlsym, (void*)Hook_dlsym };
-        dl_iterate_phdr(PatchGotCallback, &dlsym_target);
-    }
-
+static void TryPatchUnityOpenXR() {
+    if (unity_oxr_patched) return;
     void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
-    if (oxr) {
-        void* pfn = orig_dlsym(oxr, "xrGetInstanceProcAddr");
-        if (pfn && pfn != (void*)Hook_xrGetInstanceProcAddr) {
-            orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)pfn;
-            GotTarget oxr_target{ pfn, (void*)Hook_xrGetInstanceProcAddr };
-            dl_iterate_phdr(PatchGotCallback, &oxr_target);
-        }
-    }
+    if (!oxr) return;
 
-    if (!got_patched) {
-        got_patched = true;
-        LOGI("Patched dlsym & OpenXR GOT entries across loaded modules!");
+    void* pfn = dlsym(oxr, "xrGetInstanceProcAddr");
+    if (pfn && pfn != (void*)Hook_xrGetInstanceProcAddr) {
+        orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)pfn;
+        GotTarget target{ pfn, (void*)Hook_xrGetInstanceProcAddr, false };
+        dl_iterate_phdr(PatchUnityGotCallback, &target);
+        if (target.hit) {
+            unity_oxr_patched = true;
+            LOGI("Safely hooked UnityOpenXR xrGetInstanceProcAddr!");
+        }
     }
 }
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
     dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
     LOGI("Vulkan layer loaded and pinned!");
-    PatchAllModules();
 }
 
 static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
@@ -208,7 +187,7 @@ static PFN_vkQueuePresentKHR next_QueuePresentKHR = nullptr;
 extern "C" {
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
-    PatchAllModules();
+    if (!unity_oxr_patched) TryPatchUnityOpenXR();
     return next_QueuePresentKHR(queue, pPresentInfo);
 }
 
@@ -223,6 +202,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPro
     }
     return VK_SUCCESS;
 }
+
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
     if (pLayerName && std::strcmp(pLayerName, "VK_LAYER_CUSTOM_hook") == 0) {
         if (pPropertyCount) *pPropertyCount = 0;
@@ -232,7 +212,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
-    PatchAllModules();
+    if (!unity_oxr_patched) TryPatchUnityOpenXR();
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0 && next_gdpa) {
         next_QueuePresentKHR = (PFN_vkQueuePresentKHR)next_gdpa(dev, pName);
@@ -242,7 +222,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
-    PatchAllModules();
+    if (!unity_oxr_patched) TryPatchUnityOpenXR();
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
@@ -251,7 +231,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAdd
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
-    PatchAllModules();
+    if (!unity_oxr_patched) TryPatchUnityOpenXR();
     auto* chain = (VkLayerInstanceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerInstanceCreateInfo*)chain->pNext;
@@ -267,7 +247,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCre
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    PatchAllModules();
+    if (!unity_oxr_patched) TryPatchUnityOpenXR();
     auto* chain = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerDeviceCreateInfo*)chain->pNext;
