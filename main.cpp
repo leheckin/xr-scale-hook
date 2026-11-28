@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <elf.h>
 #include <link.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
@@ -54,7 +53,6 @@ static float GetPropFloat(const char* name, float fallback) {
 }
 
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
-static PFN_xrGetInstanceProcAddr orig_xrGetInstanceProcAddr = nullptr;
 static bool unity_oxr_patched = false;
 static bool logged_active = false;
 
@@ -92,69 +90,32 @@ static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time
     }
     return res;
 }
-
-static XrResult Hook_xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
-    XrResult res = orig_xrGetInstanceProcAddr(instance, name, function);
-    if (res >= 0 && name && function && *function) {
-        if (std::strcmp(name, "xrLocateSpace") == 0 && *function != (PFN_xrVoidFunction)Hook_xrLocateSpace) {
-            orig_xrLocateSpace = (PFN_xrLocateSpace)(*function);
-            *function = (PFN_xrVoidFunction)Hook_xrLocateSpace;
-            LOGI("Intercepted xrLocateSpace via xrGetInstanceProcAddr!");
-        }
-    }
-    return res;
-}
-struct GotTarget {
+struct PtrSwap {
     void* old_fn;
     void* new_fn;
-    bool hit;
+    int count;
 };
 
-static int PatchUnityGotCallback(struct dl_phdr_info* info, size_t, void* data) {
+static int ScanWritableUnityCallback(struct dl_phdr_info* info, size_t, void* data) {
     if (!info->dlpi_name) return 0;
-    // ONLY touch UnityOpenXR or Unity libraries—never system libs!
-    if (!std::strstr(info->dlpi_name, "UnityOpenXR") &&
-        !std::strstr(info->dlpi_name, "libunity") &&
-        !std::strstr(info->dlpi_name, "libil2cpp")) {
-        return 0;
-    }
+    if (!std::strstr(info->dlpi_name, "UnityOpenXR")) return 0;
 
-    auto* target = (GotTarget*)data;
-    const ElfW(Dyn)* dyn = nullptr;
+    auto* swap = (PtrSwap*)data;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
-            break;
-        }
-    }
-    if (!dyn) return 0;
-
-    uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
-    for (; dyn->d_tag != DT_NULL; ++dyn) {
-        if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
-        else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
-        else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
-        else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
-    }
-
-    uintptr_t page_size = sysconf(_SC_PAGESIZE);
-    auto scan_rela = [&](uintptr_t addr, size_t sz) {
-        if (!addr || !sz) return;
-        auto* entries = (ElfW(Rela)*)addr;
-        size_t count = sz / sizeof(ElfW(Rela));
-        for (size_t i = 0; i < count; ++i) {
-            void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
-            if (*slot == target->old_fn) {
-                uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
-                mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
-                *slot = target->new_fn;
-                target->hit = true;
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_W)) {
+            uintptr_t start = info->dlpi_addr + ph.p_vaddr;
+            uintptr_t end = start + ph.p_memsz;
+            start = (start + 7) & ~((uintptr_t)7);
+            for (uintptr_t addr = start; addr + sizeof(void*) <= end; addr += sizeof(void*)) {
+                void** slot = (void**)addr;
+                if (*slot == swap->old_fn) {
+                    *slot = swap->new_fn;
+                    swap->count++;
+                }
             }
         }
-    };
-
-    scan_rela(jmprel, pltrelsz);
-    scan_rela(rela, relasz);
+    }
     return 0;
 }
 
@@ -163,15 +124,24 @@ static void TryPatchUnityOpenXR() {
     void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
     if (!oxr) return;
 
-    void* pfn = dlsym(oxr, "xrGetInstanceProcAddr");
-    if (pfn && pfn != (void*)Hook_xrGetInstanceProcAddr) {
-        orig_xrGetInstanceProcAddr = (PFN_xrGetInstanceProcAddr)pfn;
-        GotTarget target{ pfn, (void*)Hook_xrGetInstanceProcAddr, false };
-        dl_iterate_phdr(PatchUnityGotCallback, &target);
-        if (target.hit) {
-            unity_oxr_patched = true;
-            LOGI("Safely hooked UnityOpenXR xrGetInstanceProcAddr!");
+    void* real_locate = dlsym(oxr, "xrLocateSpace");
+    if (!real_locate) {
+        auto gipa = (PFN_xrGetInstanceProcAddr)dlsym(oxr, "xrGetInstanceProcAddr");
+        if (gipa) {
+            PFN_xrVoidFunction fn = nullptr;
+            if (gipa(0, "xrLocateSpace", &fn) >= 0 && fn) {
+                real_locate = (void*)fn;
+            }
         }
+    }
+    if (!real_locate || real_locate == (void*)Hook_xrLocateSpace) return;
+
+    orig_xrLocateSpace = (PFN_xrLocateSpace)real_locate;
+    PtrSwap swap{ real_locate, (void*)Hook_xrLocateSpace, 0 };
+    dl_iterate_phdr(ScanWritableUnityCallback, &swap);
+    if (swap.count > 0) {
+        unity_oxr_patched = true;
+        LOGI("Swapped %d xrLocateSpace pointer(s) in UnityOpenXR writable data!", swap.count);
     }
 }
 
