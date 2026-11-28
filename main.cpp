@@ -53,7 +53,7 @@ static float GetPropFloat(const char* name, float fallback) {
 }
 
 static PFN_xrLocateSpace orig_xrLocateSpace = nullptr;
-static bool unity_oxr_patched = false;
+static bool oxr_patched = false;
 static bool logged_active = false;
 
 static XrResult Hook_xrLocateSpace(XrSpace space, XrSpace baseSpace, XrTime time, XrSpaceLocation* location) {
@@ -96,9 +96,14 @@ struct PtrSwap {
     int count;
 };
 
-static int ScanWritableUnityCallback(struct dl_phdr_info* info, size_t, void* data) {
+static int ScanWritableOvrCallback(struct dl_phdr_info* info, size_t, void* data) {
     if (!info->dlpi_name) return 0;
-    if (!std::strstr(info->dlpi_name, "UnityOpenXR")) return 0;
+    // Target libOVRPlugin.so, libOculusXRPlugin.so, and libopenxr_loader.so
+    if (!std::strstr(info->dlpi_name, "OVRPlugin") &&
+        !std::strstr(info->dlpi_name, "OculusXR") &&
+        !std::strstr(info->dlpi_name, "openxr")) {
+        return 0;
+    }
 
     auto* swap = (PtrSwap*)data;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
@@ -119,29 +124,20 @@ static int ScanWritableUnityCallback(struct dl_phdr_info* info, size_t, void* da
     return 0;
 }
 
-static void TryPatchUnityOpenXR() {
-    if (unity_oxr_patched) return;
+static void TryPatchOvrOpenXR() {
+    if (oxr_patched) return;
     void* oxr = dlopen("libopenxr_loader.so", RTLD_NOLOAD);
     if (!oxr) return;
 
     void* real_locate = dlsym(oxr, "xrLocateSpace");
-    if (!real_locate) {
-        auto gipa = (PFN_xrGetInstanceProcAddr)dlsym(oxr, "xrGetInstanceProcAddr");
-        if (gipa) {
-            PFN_xrVoidFunction fn = nullptr;
-            if (gipa(0, "xrLocateSpace", &fn) >= 0 && fn) {
-                real_locate = (void*)fn;
-            }
-        }
-    }
     if (!real_locate || real_locate == (void*)Hook_xrLocateSpace) return;
 
     orig_xrLocateSpace = (PFN_xrLocateSpace)real_locate;
     PtrSwap swap{ real_locate, (void*)Hook_xrLocateSpace, 0 };
-    dl_iterate_phdr(ScanWritableUnityCallback, &swap);
+    dl_iterate_phdr(ScanWritableOvrCallback, &swap);
     if (swap.count > 0) {
-        unity_oxr_patched = true;
-        LOGI("Swapped %d xrLocateSpace pointer(s) in UnityOpenXR writable data!", swap.count);
+        oxr_patched = true;
+        LOGI("Swapped %d xrLocateSpace pointer(s) in OVRPlugin/OpenXR!", swap.count);
     }
 }
 
@@ -157,7 +153,7 @@ static PFN_vkQueuePresentKHR next_QueuePresentKHR = nullptr;
 extern "C" {
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
-    if (!unity_oxr_patched) TryPatchUnityOpenXR();
+    if (!oxr_patched) TryPatchOvrOpenXR();
     return next_QueuePresentKHR(queue, pPresentInfo);
 }
 
@@ -182,7 +178,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
-    if (!unity_oxr_patched) TryPatchUnityOpenXR();
+    if (!oxr_patched) TryPatchOvrOpenXR();
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkQueuePresentKHR") == 0 && next_gdpa) {
         next_QueuePresentKHR = (PFN_vkQueuePresentKHR)next_gdpa(dev, pName);
@@ -192,7 +188,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
-    if (!unity_oxr_patched) TryPatchUnityOpenXR();
+    if (!oxr_patched) TryPatchOvrOpenXR();
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
     if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
@@ -201,7 +197,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAdd
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
-    if (!unity_oxr_patched) TryPatchUnityOpenXR();
+    if (!oxr_patched) TryPatchOvrOpenXR();
     auto* chain = (VkLayerInstanceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerInstanceCreateInfo*)chain->pNext;
@@ -217,7 +213,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCre
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    if (!unity_oxr_patched) TryPatchUnityOpenXR();
+    if (!oxr_patched) TryPatchOvrOpenXR();
     auto* chain = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
         chain = (VkLayerDeviceCreateInfo*)chain->pNext;
