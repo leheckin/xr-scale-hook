@@ -2,14 +2,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
-#include <elf.h>
-#include <link.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
-#include <vulkan/vulkan.h>
-#include <vulkan/vk_layer.h>
 
 #define LOG_TAG "XRScaleHook"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -75,18 +69,36 @@ static void ScaleRigidBody(ovrRigidBodyPosef& rb, float posScale, float velScale
     rb.LinearVelocity.z *= velScale;
 }
 
-static PFN_vrapi_GetPredictedTracking2 orig_GetPredictedTracking2 = nullptr;
-static PFN_vrapi_GetInputTrackingState orig_GetInputTrackingState = nullptr;
-
-static bool vrapi_patched = false;
+static PFN_vrapi_GetPredictedTracking2 real_GetPredictedTracking2 = nullptr;
+static PFN_vrapi_GetInputTrackingState real_GetInputTrackingState = nullptr;
 static bool logged_head = false;
 static bool logged_ctrl = false;
 
-static ovrTracking2 Hook_vrapi_GetPredictedTracking2(void* ovr, double absTime) {
-    ovrTracking2 tr = orig_GetPredictedTracking2(ovr, absTime);
+static void EnsureRealVrApi() {
+    if (real_GetPredictedTracking2 && real_GetInputTrackingState) return;
+    void* vrapi = dlopen("libvrapi.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!vrapi) return;
+    if (!real_GetPredictedTracking2) {
+        real_GetPredictedTracking2 = (PFN_vrapi_GetPredictedTracking2)dlsym(vrapi, "vrapi_GetPredictedTracking2");
+    }
+    if (!real_GetInputTrackingState) {
+        real_GetInputTrackingState = (PFN_vrapi_GetInputTrackingState)dlsym(vrapi, "vrapi_GetInputTrackingState");
+    }
+}
+__attribute__((constructor)) static void OnPreloadInit() {
+    LOGI("LD_PRELOAD XRScaleHook loaded!");
+    EnsureRealVrApi();
+}
+
+extern "C" {
+
+__attribute__((visibility("default")))
+ovrTracking2 vrapi_GetPredictedTracking2(void* ovr, double absTimeInSeconds) {
+    EnsureRealVrApi();
+    ovrTracking2 tr = real_GetPredictedTracking2(ovr, absTimeInSeconds);
     if (!logged_head) {
         logged_head = true;
-        LOGI("ACTIVE: Hook_vrapi_GetPredictedTracking2 (head) running!");
+        LOGI("ACTIVE: vrapi_GetPredictedTracking2 (head) running!");
     }
     float scale = GetPropFloat("debug.xr.scale", 1.0f);
     float vel = GetPropFloat("debug.xr.vel", 1.0f);
@@ -94,195 +106,20 @@ static ovrTracking2 Hook_vrapi_GetPredictedTracking2(void* ovr, double absTime) 
     return tr;
 }
 
-static int Hook_vrapi_GetInputTrackingState(void* ovr, double absTime, uint32_t deviceID, ovrTracking* tracking) {
-    int res = orig_GetInputTrackingState(ovr, absTime, deviceID, tracking);
+__attribute__((visibility("default")))
+int vrapi_GetInputTrackingState(void* ovr, double absTimeInSeconds, uint32_t deviceID, ovrTracking* tracking) {
+    EnsureRealVrApi();
+    int res = real_GetInputTrackingState(ovr, absTimeInSeconds, deviceID, tracking);
     if (res >= 0 && tracking) {
         if (!logged_ctrl) {
             logged_ctrl = true;
-            LOGI("ACTIVE: Hook_vrapi_GetInputTrackingState (controllers) running!");
+            LOGI("ACTIVE: vrapi_GetInputTrackingState (controllers) running!");
         }
         float scale = GetPropFloat("debug.xr.scale", 1.0f);
         float vel = GetPropFloat("debug.xr.vel", 1.0f);
         ScaleRigidBody(tracking->HeadPose, scale, vel);
     }
     return res;
-}
-struct VrApiTargets {
-    void* old_pt2;
-    void* new_pt2;
-    void* old_inp;
-    void* new_inp;
-    int hits;
-};
-
-static int PatchOvrVrApiCallback(struct dl_phdr_info* info, size_t, void* data) {
-    if (!info->dlpi_name) return 0;
-    if (!std::strstr(info->dlpi_name, "OVRPlugin")) return 0;
-
-    auto* t = (VrApiTargets*)data;
-    const ElfW(Dyn)* dyn = nullptr;
-    for (int i = 0; i < info->dlpi_phnum; ++i) {
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
-            break;
-        }
-    }
-    if (!dyn) return 0;
-
-    uintptr_t jmprel = 0, pltrelsz = 0, rela = 0, relasz = 0;
-    for (; dyn->d_tag != DT_NULL; ++dyn) {
-        if (dyn->d_tag == DT_JMPREL) jmprel = dyn->d_un.d_ptr;
-        else if (dyn->d_tag == DT_PLTRELSZ) pltrelsz = dyn->d_un.d_val;
-        else if (dyn->d_tag == DT_RELA) rela = dyn->d_un.d_ptr;
-        else if (dyn->d_tag == DT_RELASZ) relasz = dyn->d_un.d_val;
-    }
-
-    uintptr_t page_size = sysconf(_SC_PAGESIZE);
-    auto scan_rela = [&](uintptr_t offset, size_t sz) {
-        if (!offset || !sz) return;
-        // Android linker stores DT_JMPREL / DT_RELA as relative offsets from dlpi_addr!
-        uintptr_t base_rela = (offset < info->dlpi_addr) ? (info->dlpi_addr + offset) : offset;
-        auto* entries = (ElfW(Rela)*)base_rela;
-        size_t count = sz / sizeof(ElfW(Rela));
-        for (size_t i = 0; i < count; ++i) {
-            void** slot = (void**)(info->dlpi_addr + entries[i].r_offset);
-            void* cur = *slot;
-            void* rep = nullptr;
-            if (t->old_pt2 && cur == t->old_pt2) rep = t->new_pt2;
-            else if (t->old_inp && cur == t->old_inp) rep = t->new_inp;
-            if (rep) {
-                uintptr_t page = (uintptr_t)slot & ~(page_size - 1);
-                mprotect((void*)page, page_size, PROT_READ | PROT_WRITE);
-                *slot = rep;
-                t->hits++;
-            }
-        }
-    };
-
-    scan_rela(jmprel, pltrelsz);
-    scan_rela(rela, relasz);
-    return 0;
-}
-
-static void TryPatchVrApi() {
-    if (vrapi_patched) return;
-    void* vrapi = dlopen("libvrapi.so", RTLD_NOLOAD);
-    if (!vrapi) return;
-
-    void* fn_pt2 = dlsym(vrapi, "vrapi_GetPredictedTracking2");
-    void* fn_inp = dlsym(vrapi, "vrapi_GetInputTrackingState");
-    if (!fn_pt2 && !fn_inp) return;
-
-    orig_GetPredictedTracking2 = (PFN_vrapi_GetPredictedTracking2)fn_pt2;
-    orig_GetInputTrackingState = (PFN_vrapi_GetInputTrackingState)fn_inp;
-
-    VrApiTargets targets{
-        fn_pt2, (void*)Hook_vrapi_GetPredictedTracking2,
-        fn_inp, (void*)Hook_vrapi_GetInputTrackingState,
-        0
-    };
-    dl_iterate_phdr(PatchOvrVrApiCallback, &targets);
-    if (targets.hits > 0) {
-        vrapi_patched = true;
-        LOGI("Patched %d VrApi GOT slot(s) in libOVRPlugin.so!", targets.hits);
-    }
-}
-
-__attribute__((constructor)) static void OnLibraryLoaded() {
-    dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
-    LOGI("Vulkan layer loaded and pinned!");
-    TryPatchVrApi();
-}
-
-static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
-static PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
-static PFN_vkQueuePresentKHR next_QueuePresentKHR = nullptr;
-
-extern "C" {
-
-VKAPI_ATTR VkResult VKAPI_CALL Hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
-    if (!vrapi_patched) TryPatchVrApi();
-    return next_QueuePresentKHR(queue, pPresentInfo);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
-    if (pPropertyCount) *pPropertyCount = 1;
-    if (pProperties) {
-        std::memset(pProperties, 0, sizeof(VkLayerProperties));
-        std::strncpy(pProperties->layerName, "VK_LAYER_CUSTOM_hook", VK_MAX_EXTENSION_NAME_SIZE);
-        pProperties->specVersion = VK_MAKE_VERSION(1, 1, 0);
-        pProperties->implementationVersion = 1;
-        std::strncpy(pProperties->description, "Custom VrApi Pose Scale Hook Layer", VK_MAX_DESCRIPTION_SIZE);
-    }
-    return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
-    if (pLayerName && std::strcmp(pLayerName, "VK_LAYER_CUSTOM_hook") == 0) {
-        if (pPropertyCount) *pPropertyCount = 0;
-        return VK_SUCCESS;
-    }
-    return VK_ERROR_LAYER_NOT_PRESENT;
-}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetDeviceProcAddr(VkDevice dev, const char* pName) {
-    if (!vrapi_patched) TryPatchVrApi();
-    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
-    if (std::strcmp(pName, "vkQueuePresentKHR") == 0 && next_gdpa) {
-        next_QueuePresentKHR = (PFN_vkQueuePresentKHR)next_gdpa(dev, pName);
-        if (next_QueuePresentKHR) return (PFN_vkVoidFunction)Hook_vkQueuePresentKHR;
-    }
-    return next_gdpa ? next_gdpa(dev, pName) : nullptr;
-}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL VK_LAYER_CUSTOM_hook_GetInstanceProcAddr(VkInstance inst, const char* pName) {
-    if (!vrapi_patched) TryPatchVrApi();
-    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
-    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
-    if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceLayerProperties;
-    if (std::strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
-    return next_gipa ? next_gipa(inst, pName) : nullptr;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
-    if (!vrapi_patched) TryPatchVrApi();
-    auto* chain = (VkLayerInstanceCreateInfo*)pCreateInfo->pNext;
-    while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
-        chain = (VkLayerInstanceCreateInfo*)chain->pNext;
-    }
-    if (!chain || !chain->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
-
-    next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
-
-    auto fpCreateInstance = (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");
-    if (!fpCreateInstance) return VK_ERROR_INITIALIZATION_FAILED;
-    return fpCreateInstance(pCreateInfo, pAllocator, pInstance);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    if (!vrapi_patched) TryPatchVrApi();
-    auto* chain = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
-    while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
-        chain = (VkLayerDeviceCreateInfo*)chain->pNext;
-    }
-    if (!chain || !chain->u.pLayerInfo) return VK_ERROR_INITIALIZATION_FAILED;
-
-    next_gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-    next_gdpa = chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;
-    chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
-
-    auto fpCreateDevice = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
-    if (!fpCreateDevice) return VK_ERROR_INITIALIZATION_FAILED;
-    return fpCreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVersionStruct) {
-    if (pVersionStruct->loaderLayerInterfaceVersion >= 2) {
-        pVersionStruct->pfnGetInstanceProcAddr = VK_LAYER_CUSTOM_hook_GetInstanceProcAddr;
-        pVersionStruct->pfnGetDeviceProcAddr = VK_LAYER_CUSTOM_hook_GetDeviceProcAddr;
-    }
-    return VK_SUCCESS;
 }
 
 }
