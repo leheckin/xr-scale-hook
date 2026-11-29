@@ -4,6 +4,10 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <string>
+#include <fstream>
+#include <thread>
+#include <chrono>
 #include <sys/mman.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
@@ -112,38 +116,21 @@ static bool PatchMethodPointer(void* methodInfoPtr, void* newFn, void** outOrigF
 }
 
 static void Hook_Application_Quit(int exitCode) {
-    LOGI("Blocked Application.Quit(%d) from closing the game!", exitCode);
+    LOGI("Blocked IL2CPP Quit/Exit(%d)!", exitCode);
 }
 
 static void Hook_Application_Quit_0() {
-    LOGI("Blocked Application.Quit() from closing the game!");
+    LOGI("Blocked IL2CPP Quit()!");
 }
 
-static void* g_il2cppHandle = nullptr;
-static bool g_hooksInstalled = false;
-
-typedef void* (*PFN_dlsym)(void* handle, const char* symbol);
-static PFN_dlsym orig_dlsym = nullptr;
-
-static void* GetRealDlsym(void* handle, const char* symbol) {
-    if (!orig_dlsym) {
-        orig_dlsym = (PFN_dlsym)dlvsym(RTLD_NEXT, "dlsym", "LIBC");
-        if (!orig_dlsym) orig_dlsym = (PFN_dlsym)dlsym(RTLD_NEXT, "dlsym");
-    }
-    return orig_dlsym ? orig_dlsym(handle, symbol) : nullptr;
-}
-
-static void InstallAllIl2CppHooks() {
-    if (g_hooksInstalled || !g_il2cppHandle) return;
-    g_hooksInstalled = true;
-
-    auto il2cpp_domain_get = (PFN_il2cpp_domain_get)GetRealDlsym(g_il2cppHandle, "il2cpp_domain_get");
-    auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)GetRealDlsym(g_il2cppHandle, "il2cpp_domain_get_assemblies");
-    auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)GetRealDlsym(g_il2cppHandle, "il2cpp_assembly_get_image");
-    auto il2cpp_class_from_name = (PFN_il2cpp_class_from_name)GetRealDlsym(g_il2cppHandle, "il2cpp_class_from_name");
-    auto il2cpp_class_get_method_from_name = (PFN_il2cpp_class_get_method_from_name)GetRealDlsym(g_il2cppHandle, "il2cpp_class_get_method_from_name");
-    auto il2cpp_class_get_field_from_name = (PFN_il2cpp_class_get_field_from_name)GetRealDlsym(g_il2cppHandle, "il2cpp_class_get_field_from_name");
-    fn_il2cpp_field_get_value = (PFN_il2cpp_field_get_value)GetRealDlsym(g_il2cppHandle, "il2cpp_field_get_value");
+static void InstallAllIl2CppHooks(void* il2cppHandle) {
+    auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cppHandle, "il2cpp_domain_get");
+    auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(il2cppHandle, "il2cpp_domain_get_assemblies");
+    auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)dlsym(il2cppHandle, "il2cpp_assembly_get_image");
+    auto il2cpp_class_from_name = (PFN_il2cpp_class_from_name)dlsym(il2cppHandle, "il2cpp_class_from_name");
+    auto il2cpp_class_get_method_from_name = (PFN_il2cpp_class_get_method_from_name)dlsym(il2cppHandle, "il2cpp_class_get_method_from_name");
+    auto il2cpp_class_get_field_from_name = (PFN_il2cpp_class_get_field_from_name)dlsym(il2cppHandle, "il2cpp_class_get_field_from_name");
+    fn_il2cpp_field_get_value = (PFN_il2cpp_field_get_value)dlsym(il2cppHandle, "il2cpp_field_get_value");
 
     if (!il2cpp_domain_get || !il2cpp_class_from_name) {
         LOGI("Failed to resolve core IL2CPP symbols");
@@ -158,9 +145,10 @@ static void InstallAllIl2CppHooks() {
         return;
     }
 
-    LOGI("IL2CPP initialized cleanly on main thread with %zu assemblies!", count);
+    LOGI("IL2CPP ready with %zu assemblies!", count);
 
     void* appClass = nullptr;
+    void* envClass = nullptr;
     void* playerClass = nullptr;
     void* rbClass = nullptr;
 
@@ -168,19 +156,23 @@ static void InstallAllIl2CppHooks() {
         void* img = il2cpp_assembly_get_image(assemblies[i]);
         if (!img) continue;
         if (!appClass) appClass = il2cpp_class_from_name(img, "UnityEngine", "Application");
+        if (!envClass) envClass = il2cpp_class_from_name(img, "System", "Environment");
         if (!playerClass) playerClass = il2cpp_class_from_name(img, "GorillaLocomotion", "Player");
         if (!rbClass) rbClass = il2cpp_class_from_name(img, "UnityEngine", "Rigidbody");
     }
 
+    void* dummyOrig = nullptr;
     if (appClass) {
-        void* quit0 = il2cpp_class_get_method_from_name(appClass, "Quit", 0);
-        void* quit1 = il2cpp_class_get_method_from_name(appClass, "Quit", 1);
-        void* dummyOrig = nullptr;
-        if (PatchMethodPointer(quit0, (void*)Hook_Application_Quit_0, &dummyOrig)) {
+        if (PatchMethodPointer(il2cpp_class_get_method_from_name(appClass, "Quit", 0), (void*)Hook_Application_Quit_0, &dummyOrig)) {
             LOGI("Hooked UnityEngine.Application::Quit()");
         }
-        if (PatchMethodPointer(quit1, (void*)Hook_Application_Quit, &dummyOrig)) {
+        if (PatchMethodPointer(il2cpp_class_get_method_from_name(appClass, "Quit", 1), (void*)Hook_Application_Quit, &dummyOrig)) {
             LOGI("Hooked UnityEngine.Application::Quit(int)");
+        }
+    }
+    if (envClass) {
+        if (PatchMethodPointer(il2cpp_class_get_method_from_name(envClass, "Exit", 1), (void*)Hook_Application_Quit, &dummyOrig)) {
+            LOGI("Hooked System.Environment::Exit(int)");
         }
     }
 
@@ -204,29 +196,37 @@ static void InstallAllIl2CppHooks() {
         LOGI("Warning: GorillaLocomotion.Player not found");
     }
 }
-typedef int (*PFN_il2cpp_init)(const char* domain_name);
-typedef int (*PFN_il2cpp_init_utf16)(const uint16_t* domain_name);
+static void WatchAndHookIl2Cpp() {
+    while (true) {
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            size_t pos = line.find("/libil2cpp.so");
+            if (pos != std::string::npos) {
+                size_t start = line.rfind(' ', pos);
+                std::string fullPath = (start == std::string::npos) ? line : line.substr(start + 1);
+                LOGI("Found libil2cpp at: %s", fullPath.c_str());
 
-static PFN_il2cpp_init orig_il2cpp_init = nullptr;
-static PFN_il2cpp_init_utf16 orig_il2cpp_init_utf16 = nullptr;
+                void* handle = dlopen(fullPath.c_str(), RTLD_NOLOAD | RTLD_NOW);
+                if (!handle) handle = dlopen(fullPath.c_str(), RTLD_NOW);
+                if (!handle) {
+                    LOGI("dlopen failed: %s", dlerror());
+                    return;
+                }
 
-static int Hook_il2cpp_init(const char* domain_name) {
-    LOGI("Intercepted il2cpp_init on main thread!");
-    int res = orig_il2cpp_init ? orig_il2cpp_init(domain_name) : 0;
-    InstallAllIl2CppHooks();
-    return res;
-}
-
-static int Hook_il2cpp_init_utf16(const uint16_t* domain_name) {
-    LOGI("Intercepted il2cpp_init_utf16 on main thread!");
-    int res = orig_il2cpp_init_utf16 ? orig_il2cpp_init_utf16(domain_name) : 0;
-    InstallAllIl2CppHooks();
-    return res;
+                std::this_thread::sleep_for(std::chrono::milliseconds(110));
+                InstallAllIl2CppHooks(handle);
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
     dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
-    LOGI("MonkePullMod loaded via LD_PRELOAD! Intercepting il2cpp_init...");
+    LOGI("MonkePullMod loaded! Exit-blockers active...");
+    std::thread(WatchAndHookIl2Cpp).detach();
 }
 
 static PFN_vkGetInstanceProcAddr next_gipa = nullptr;
@@ -234,21 +234,32 @@ static PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
 
 extern "C" {
 
-void* dlsym(void* handle, const char* symbol) {
-    void* realSym = GetRealDlsym(handle, symbol);
-    if (symbol && realSym) {
-        if (std::strcmp(symbol, "il2cpp_init") == 0) {
-            g_il2cppHandle = handle;
-            orig_il2cpp_init = (PFN_il2cpp_init)realSym;
-            return (void*)Hook_il2cpp_init;
-        }
-        if (std::strcmp(symbol, "il2cpp_init_utf16") == 0) {
-            g_il2cppHandle = handle;
-            orig_il2cpp_init_utf16 = (PFN_il2cpp_init_utf16)realSym;
-            return (void*)Hook_il2cpp_init_utf16;
-        }
+[[noreturn]] void exit(int status) {
+    LOGI("Blocked native exit(%d)! Parking calling thread...", status);
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::hours(24));
     }
-    return realSym;
+}
+
+[[noreturn]] void _exit(int status) {
+    LOGI("Blocked native _exit(%d)! Parking calling thread...", status);
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::hours(24));
+    }
+}
+
+[[noreturn]] void _Exit(int status) {
+    LOGI("Blocked native _Exit(%d)! Parking calling thread...", status);
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::hours(24));
+    }
+}
+
+[[noreturn]] void abort(void) {
+    LOGI("Blocked native abort()! Parking calling thread...");
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::hours(24));
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
