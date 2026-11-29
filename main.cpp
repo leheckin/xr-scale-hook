@@ -116,13 +116,13 @@ static bool PatchMethodPointer(void* methodInfoPtr, void* newFn, void** outOrigF
     info->methodPointer = newFn;
     return true;
 }
+
 static void InitIl2CppHooks() {
     void* il2cpp = nullptr;
     while (!il2cpp) {
         il2cpp = dlopen("libil2cpp.so", RTLD_NOLOAD);
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cpp, "il2cpp_domain_get");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(il2cpp, "il2cpp_domain_get_assemblies");
     auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)dlsym(il2cpp, "il2cpp_assembly_get_image");
@@ -172,7 +172,7 @@ static void InitIl2CppHooks() {
 }
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
-    dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
+    dlopen("libVkLayer_CUSTOM_hook.so", RTLD_NOLOAD | RTLD_NODELETE);
     LOGI("MonkePullMod loaded! Starting IL2CPP hook thread...");
     std::thread(InitIl2CppHooks).detach();
 }
