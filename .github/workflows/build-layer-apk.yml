@@ -29,16 +29,11 @@ jobs:
 
       - name: Create Minimal AndroidManifest.xml
         run: |
-          cat << 'EOF' > AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://android.com"
-              package="com.custom.vklayer"
-              android:versionCode="1"
-              android:versionName="1.0">
-              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
-              <application android:label="CustomVkLayerHost" android:extractNativeLibs="true" android:hasCode="false" />
-          </manifest>
-          EOF
+          printf '<?xml version="1.0" encoding="utf-8"?>\n' > AndroidManifest.xml
+          printf '<manifest xmlns:android="http://android.com" package="com.custom.vklayer" android:versionCode="1" android:versionName="1.0">\n' >> AndroidManifest.xml
+          printf '    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />\n' >> AndroidManifest.xml
+          printf '    <application android:label="CustomVkLayerHost" android:extractNativeLibs="true" android:hasCode="false" />\n' >> AndroidManifest.xml
+          printf '</manifest>\n' >> AndroidManifest.xml
 
       - name: Package & Sign Helper APK
         run: |
@@ -46,7 +41,9 @@ jobs:
           BUILD_TOOLS=$(ls -d "$SDK_PATH"/build-tools/* | sort -V | tail -n 1)
           PLATFORM=$(ls -d "$SDK_PATH"/platforms/android-* | sort -V | tail -n 1)
 
-          "$BUILD_TOOLS/aapt" package -f -M AndroidManifest.xml -I "$PLATFORM/android.jar" -F unaligned.apk layer_pkg
+          "$BUILD_TOOLS/aapt" package -f -M AndroidManifest.xml \
+            --min-sdk-version 29 --target-sdk-version 32 \
+            -I "$PLATFORM/android.jar" -F unaligned.apk layer_pkg
           "$BUILD_TOOLS/zipalign" -p 4 unaligned.apk aligned.apk
           keytool -genkey -v -keystore layer.keystore -storepass android -alias layerkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=VkLayer,O=Android,C=US"
           "$BUILD_TOOLS/apksigner" sign --ks layer.keystore --ks-pass pass:android --out VkLayerHost.apk aligned.apk
