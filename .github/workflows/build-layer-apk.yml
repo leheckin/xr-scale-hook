@@ -1,0 +1,53 @@
+name: Build Layer Host APK
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Grab Built .so
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p layer_pkg/lib/arm64-v8a
+          # Downloads libVkLayer_custom.so from your latest release (or adjust path if built in-job)
+          gh release download -R ${{ github.repository }} -p "*VkLayer*.so" -D downloads
+          SO_FILE=$(ls downloads/*.so | head -n 1)
+          # Android Vulkan loader maps VK_LAYER_CUSTOM_hook -> libVkLayer_CUSTOM_hook.so
+          cp "$SO_FILE" layer_pkg/lib/arm64-v8a/libVkLayer_CUSTOM_hook.so
+
+      - name: Create Minimal AndroidManifest.xml
+        run: |
+          cat << 'EOF' > layer_pkg/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://android.com"
+              package="com.custom.vklayer"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
+              <application android:label="CustomVkLayerHost" android:extractNativeLibs="true" android:hasCode="false" />
+          </manifest>
+          EOF
+
+      - name: Package & Sign Helper APK
+        run: |
+          SDK_PATH="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK_PATH"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM=$(ls -d "$SDK_PATH"/platforms/android-* | sort -V | tail -n 1)
+
+          "$BUILD_TOOLS/aapt" package -f -M layer_pkg/AndroidManifest.xml -I "$PLATFORM/android.jar" -F unaligned.apk layer_pkg
+          "$BUILD_TOOLS/zipalign" -p 4 unaligned.apk aligned.apk
+          keytool -genkey -v -keystore layer.keystore -storepass android -alias layerkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=VkLayer,O=Android,C=US"
+          "$BUILD_TOOLS/apksigner" sign --ks layer.keystore --ks-pass pass:android --out VkLayerHost.apk aligned.apk
+
+      - name: Upload VkLayerHost.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VkLayerHost
+          path: VkLayerHost.apk
