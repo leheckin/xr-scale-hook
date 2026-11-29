@@ -214,7 +214,11 @@ static void WatchAndHookIl2Cpp() {
                     return;
                 }
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(110));
+                auto fn_domain_get = (PFN_il2cpp_domain_get)dlsym(handle, "il2cpp_domain_get");
+                while (fn_domain_get && !fn_domain_get()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
                 InstallAllIl2CppHooks(handle);
                 return;
             }
@@ -225,7 +229,7 @@ static void WatchAndHookIl2Cpp() {
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
     dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
-    LOGI("MonkePullMod loaded! Exit-blockers active...");
+    LOGI("MonkePullMod loaded! Polling il2cpp_domain_get...");
     std::thread(WatchAndHookIl2Cpp).detach();
 }
 
