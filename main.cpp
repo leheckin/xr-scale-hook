@@ -4,6 +4,8 @@
 #include <cstring>
 #include <cstdint>
 #include <cmath>
+#include <string>
+#include <fstream>
 #include <thread>
 #include <chrono>
 #include <sys/mman.h>
@@ -123,24 +125,18 @@ static void Hook_Application_Quit_0() {
 
 static void* OpenIl2CppFromMaps() {
     while (true) {
-        FILE* fp = std::fopen("/proc/self/maps", "r");
-        if (fp) {
-            char line;
-            while (std::fgets(line, sizeof(line), fp)) {
-                char* path = std::strstr(line, "/libil2cpp.so");
-                if (path) {
-                    char* start = path;
-                    while (start > line && *(start - 1) != ' ') --start;
-                    char* nl = std::strchr(start, '\n');
-                    if (nl) *nl = '\0';
-                    std::fclose(fp);
-                    LOGI("Found libil2cpp at: %s", start);
-                    void* handle = dlopen(start, RTLD_NOLOAD | RTLD_NOW);
-                    if (!handle) handle = dlopen(start, RTLD_NOW);
-                    return handle;
-                }
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while (std::getline(maps, line)) {
+            size_t pos = line.find("/libil2cpp.so");
+            if (pos != std::string::npos) {
+                size_t start = line.rfind(' ', pos);
+                std::string fullPath = (start == std::string::npos) ? line : line.substr(start + 1);
+                LOGI("Found libil2cpp at: %s", fullPath.c_str());
+                void* handle = dlopen(fullPath.c_str(), RTLD_NOLOAD | RTLD_NOW);
+                if (!handle) handle = dlopen(fullPath.c_str(), RTLD_NOW);
+                return handle;
             }
-            std::fclose(fp);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
