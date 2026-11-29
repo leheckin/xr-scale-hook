@@ -10,27 +10,37 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 typedef void* (*PFN_il2cpp_domain_get)();
+typedef void* (*PFN_il2cpp_thread_attach)(void* domain);
 typedef void** (*PFN_il2cpp_domain_get_assemblies)(void* domain, size_t* size);
 typedef void* (*PFN_il2cpp_assembly_get_image)(void* assembly);
 typedef void* (*PFN_il2cpp_class_from_name)(void* image, const char* namespaze, const char* name);
 typedef void* (*PFN_il2cpp_class_get_field_from_name)(void* klass, const char* name);
-typedef void (*PFN_il2cpp_field_get_value)(void* obj, void* field, void* value);
+typedef void (*PFN_il2cpp_field_static_get_value)(void* field, void* value);
 typedef void (*PFN_il2cpp_field_set_value)(void* obj, void* field, void* value);
 
 static bool ApplyPullMultiplier(void* handle) {
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(handle, "il2cpp_domain_get");
+    auto il2cpp_thread_attach = (PFN_il2cpp_thread_attach)dlsym(handle, "il2cpp_thread_attach");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(handle, "il2cpp_domain_get_assemblies");
     auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)dlsym(handle, "il2cpp_assembly_get_image");
     auto il2cpp_class_from_name = (PFN_il2cpp_class_from_name)dlsym(handle, "il2cpp_class_from_name");
     auto il2cpp_class_get_field_from_name = (PFN_il2cpp_class_get_field_from_name)dlsym(handle, "il2cpp_class_get_field_from_name");
-    auto il2cpp_field_get_value = (PFN_il2cpp_field_get_value)dlsym(handle, "il2cpp_field_get_value");
+    auto il2cpp_field_static_get_value = (PFN_il2cpp_field_static_get_value)dlsym(handle, "il2cpp_field_static_get_value");
     auto il2cpp_field_set_value = (PFN_il2cpp_field_set_value)dlsym(handle, "il2cpp_field_set_value");
 
-    if (!il2cpp_domain_get || !il2cpp_class_from_name) return false;
+    if (!il2cpp_domain_get || !il2cpp_class_from_name || !il2cpp_field_static_get_value || !il2cpp_field_set_value) {
+        return false;
+    }
 
     void* domain = il2cpp_domain_get();
+    if (!domain) return false;
+
+    if (il2cpp_thread_attach) {
+        il2cpp_thread_attach(domain);
+    }
+
     size_t count = 0;
-    void** assemblies = domain ? il2cpp_domain_get_assemblies(domain, &count) : nullptr;
+    void** assemblies = il2cpp_domain_get_assemblies(domain, &count);
     if (!assemblies || count == 0) return false;
 
     void* playerClass = nullptr;
@@ -41,19 +51,20 @@ static bool ApplyPullMultiplier(void* handle) {
     }
     if (!playerClass) return false;
 
+    // Safely read static Player.Instance field
     void* instanceField = il2cpp_class_get_field_from_name(playerClass, "Instance");
     if (!instanceField) instanceField = il2cpp_class_get_field_from_name(playerClass, "_instance");
     if (!instanceField) return false;
 
     void* playerInstance = nullptr;
-    il2cpp_field_get_value(nullptr, instanceField, &playerInstance);
-    if (!playerInstance) return false;
+    il2cpp_field_static_get_value(instanceField, &playerInstance);
+    if (!playerInstance) return false; // Player hasn't spawned into the map yet
 
     void* jumpMultField = il2cpp_class_get_field_from_name(playerClass, "jumpMultiplier");
     void* maxSpeedField = il2cpp_class_get_field_from_name(playerClass, "maxJumpSpeed");
 
-    float newMultiplier = 2.0f;  // 2.0x pull boost (default is ~1.1f)
-    float newMaxSpeed = 14.0f;   // Raised speed cap so 2.0x pull isn't clamped
+    float newMultiplier = 2.0f;
+    float newMaxSpeed = 14.0f;
 
     if (jumpMultField) il2cpp_field_set_value(playerInstance, jumpMultField, &newMultiplier);
     if (maxSpeedField) il2cpp_field_set_value(playerInstance, maxSpeedField, &newMaxSpeed);
@@ -75,6 +86,9 @@ static void ModThread() {
                 if (!handle) handle = dlopen(fullPath.c_str(), RTLD_NOW);
                 if (!handle) return;
 
+                // Wait 3 seconds for Unity scene & Player to finish spawning
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+
                 for (int i = 0; i < 60; ++i) {
                     if (ApplyPullMultiplier(handle)) return;
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -82,7 +96,7 @@ static void ModThread() {
                 return;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
