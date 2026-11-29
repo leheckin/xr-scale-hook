@@ -138,7 +138,7 @@ static void* OpenIl2CppFromMaps() {
                 return handle;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
 static void InitIl2CppHooks() {
@@ -148,8 +148,8 @@ static void InitIl2CppHooks() {
         return;
     }
 
-    // Give Unity 250ms to finish il2cpp_init() before querying assemblies
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // Fast 50ms pause so il2cpp_init finishes while still beating the 269ms quit check
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cpp, "il2cpp_domain_get");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(il2cpp, "il2cpp_domain_get_assemblies");
@@ -166,9 +166,9 @@ static void InitIl2CppHooks() {
 
     void* domain = nullptr;
     while (!(domain = il2cpp_domain_get())) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     size_t count = 0;
     void** assemblies = il2cpp_domain_get_assemblies(domain, &count);
