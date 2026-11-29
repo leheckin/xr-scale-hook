@@ -1,26 +1,25 @@
 name: Build Layer Host APK
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
 
-      - name: Grab Built .so
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compile main.cpp with Android NDK
         run: |
           mkdir -p layer_pkg/lib/arm64-v8a
-          # Downloads libVkLayer_custom.so from your latest release (or adjust path if built in-job)
-          gh release download -R ${{ github.repository }} -p "*VkLayer*.so" -D downloads
-          SO_FILE=$(ls downloads/*.so | head -n 1)
-          # Android Vulkan loader maps VK_LAYER_CUSTOM_hook -> libVkLayer_CUSTOM_hook.so
-          cp "$SO_FILE" layer_pkg/lib/arm64-v8a/libVkLayer_CUSTOM_hook.so
+          NDK_DIR=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/ndk/* | sort -V | tail -n 1)
+          CLANG="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
+
+          "$CLANG" -shared -fPIC -O2 -std=c++17 main.cpp \
+            -o layer_pkg/lib/arm64-v8a/libVkLayer_CUSTOM_hook.so \
+            -llog -lvulkan -ldl
 
       - name: Create Minimal AndroidManifest.xml
         run: |
@@ -46,7 +45,7 @@ jobs:
           keytool -genkey -v -keystore layer.keystore -storepass android -alias layerkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=VkLayer,O=Android,C=US"
           "$BUILD_TOOLS/apksigner" sign --ks layer.keystore --ks-pass pass:android --out VkLayerHost.apk aligned.apk
 
-      - name: Upload VkLayerHost.apk Artifact
+      - name: Upload VkLayerHost.apk
         uses: actions/upload-artifact@v4
         with:
           name: VkLayerHost
