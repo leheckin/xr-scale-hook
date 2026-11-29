@@ -234,28 +234,28 @@ static PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
 
 extern "C" {
 
-[[noreturn]] void exit(int status) {
+void exit(int status) {
     LOGI("Blocked native exit(%d)! Parking calling thread...", status);
     while (true) {
         std::this_thread::sleep_for(std::chrono::hours(24));
     }
 }
 
-[[noreturn]] void _exit(int status) {
+void _exit(int status) {
     LOGI("Blocked native _exit(%d)! Parking calling thread...", status);
     while (true) {
         std::this_thread::sleep_for(std::chrono::hours(24));
     }
 }
 
-[[noreturn]] void _Exit(int status) {
+void _Exit(int status) {
     LOGI("Blocked native _Exit(%d)! Parking calling thread...", status);
     while (true) {
         std::this_thread::sleep_for(std::chrono::hours(24));
     }
 }
 
-[[noreturn]] void abort(void) {
+void abort(void) {
     LOGI("Blocked native abort()! Parking calling thread...");
     while (true) {
         std::this_thread::sleep_for(std::chrono::hours(24));
