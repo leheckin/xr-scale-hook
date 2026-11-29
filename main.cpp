@@ -117,12 +117,20 @@ static bool PatchMethodPointer(void* methodInfoPtr, void* newFn, void** outOrigF
     return true;
 }
 
+static void Hook_Application_Quit(int exitCode) {
+    LOGI("Blocked Application.Quit(%d) from closing the game!", exitCode);
+}
+
+static void Hook_Application_Quit_0() {
+    LOGI("Blocked Application.Quit() from closing the game!");
+}
 static void InitIl2CppHooks() {
     void* il2cpp = nullptr;
     while (!il2cpp) {
         il2cpp = dlopen("libil2cpp.so", RTLD_NOLOAD);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cpp, "il2cpp_domain_get");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(il2cpp, "il2cpp_domain_get_assemblies");
     auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)dlsym(il2cpp, "il2cpp_assembly_get_image");
@@ -136,20 +144,37 @@ static void InitIl2CppHooks() {
         return;
     }
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-
-    void* domain = il2cpp_domain_get();
+    void* domain = nullptr;
     size_t count = 0;
-    void** assemblies = il2cpp_domain_get_assemblies(domain, &count);
+    void** assemblies = nullptr;
+    while (count == 0) {
+        domain = il2cpp_domain_get();
+        if (domain) assemblies = il2cpp_domain_get_assemblies(domain, &count);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
+    void* appClass = nullptr;
     void* playerClass = nullptr;
     void* rbClass = nullptr;
 
     for (size_t i = 0; i < count; ++i) {
         void* img = il2cpp_assembly_get_image(assemblies[i]);
         if (!img) continue;
+        if (!appClass) appClass = il2cpp_class_from_name(img, "UnityEngine", "Application");
         if (!playerClass) playerClass = il2cpp_class_from_name(img, "GorillaLocomotion", "Player");
         if (!rbClass) rbClass = il2cpp_class_from_name(img, "UnityEngine", "Rigidbody");
+    }
+
+    if (appClass) {
+        void* quit0 = il2cpp_class_get_method_from_name(appClass, "Quit", 0);
+        void* quit1 = il2cpp_class_get_method_from_name(appClass, "Quit", 1);
+        void* dummyOrig = nullptr;
+        if (PatchMethodPointer(quit0, (void*)Hook_Application_Quit_0, &dummyOrig)) {
+            LOGI("Hooked UnityEngine.Application::Quit()");
+        }
+        if (PatchMethodPointer(quit1, (void*)Hook_Application_Quit, &dummyOrig)) {
+            LOGI("Hooked UnityEngine.Application::Quit(int)");
+        }
     }
 
     if (rbClass) {
@@ -172,7 +197,7 @@ static void InitIl2CppHooks() {
 }
 
 __attribute__((constructor)) static void OnLibraryLoaded() {
-    dlopen("libVkLayer_CUSTOM_hook.so", RTLD_NOLOAD | RTLD_NODELETE);
+    dlopen("libVkLayer_custom.so", RTLD_NOLOAD | RTLD_NODELETE);
     LOGI("MonkePullMod loaded! Starting IL2CPP hook thread...");
     std::thread(InitIl2CppHooks).detach();
 }
