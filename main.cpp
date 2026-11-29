@@ -17,8 +17,9 @@ typedef void* (*PFN_il2cpp_class_from_name)(void* image, const char* namespaze, 
 typedef void* (*PFN_il2cpp_class_get_field_from_name)(void* klass, const char* name);
 typedef void (*PFN_il2cpp_field_static_get_value)(void* field, void* value);
 typedef void (*PFN_il2cpp_field_set_value)(void* obj, void* field, void* value);
+typedef void (*PFN_il2cpp_field_get_value)(void* obj, void* field, void* value);
 
-static bool ApplyPullMultiplier(void* handle) {
+static bool ApplyPullMultiplier(void* handle, bool& threadAttached) {
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(handle, "il2cpp_domain_get");
     auto il2cpp_thread_attach = (PFN_il2cpp_thread_attach)dlsym(handle, "il2cpp_thread_attach");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(handle, "il2cpp_domain_get_assemblies");
@@ -27,6 +28,7 @@ static bool ApplyPullMultiplier(void* handle) {
     auto il2cpp_class_get_field_from_name = (PFN_il2cpp_class_get_field_from_name)dlsym(handle, "il2cpp_class_get_field_from_name");
     auto il2cpp_field_static_get_value = (PFN_il2cpp_field_static_get_value)dlsym(handle, "il2cpp_field_static_get_value");
     auto il2cpp_field_set_value = (PFN_il2cpp_field_set_value)dlsym(handle, "il2cpp_field_set_value");
+    auto il2cpp_field_get_value = (PFN_il2cpp_field_get_value)dlsym(handle, "il2cpp_field_get_value");
 
     if (!il2cpp_domain_get || !il2cpp_class_from_name || !il2cpp_field_static_get_value || !il2cpp_field_set_value) {
         return false;
@@ -35,8 +37,9 @@ static bool ApplyPullMultiplier(void* handle) {
     void* domain = il2cpp_domain_get();
     if (!domain) return false;
 
-    if (il2cpp_thread_attach) {
+    if (!threadAttached && il2cpp_thread_attach) {
         il2cpp_thread_attach(domain);
+        threadAttached = true;
     }
 
     size_t count = 0;
@@ -51,25 +54,32 @@ static bool ApplyPullMultiplier(void* handle) {
     }
     if (!playerClass) return false;
 
-    // Safely read static Player.Instance field
     void* instanceField = il2cpp_class_get_field_from_name(playerClass, "Instance");
     if (!instanceField) instanceField = il2cpp_class_get_field_from_name(playerClass, "_instance");
     if (!instanceField) return false;
 
     void* playerInstance = nullptr;
     il2cpp_field_static_get_value(instanceField, &playerInstance);
-    if (!playerInstance) return false; // Player hasn't spawned into the map yet
+    if (!playerInstance) return false;
 
     void* jumpMultField = il2cpp_class_get_field_from_name(playerClass, "jumpMultiplier");
     void* maxSpeedField = il2cpp_class_get_field_from_name(playerClass, "maxJumpSpeed");
 
     float newMultiplier = 2.0f;
     float newMaxSpeed = 14.0f;
+    float currentMultiplier = 0.0f;
 
-    if (jumpMultField) il2cpp_field_set_value(playerInstance, jumpMultField, &newMultiplier);
-    if (maxSpeedField) il2cpp_field_set_value(playerInstance, maxSpeedField, &newMaxSpeed);
+    if (jumpMultField && il2cpp_field_get_value) {
+        il2cpp_field_get_value(playerInstance, jumpMultField, &currentMultiplier);
+    }
 
-    LOGI("SUCCESS: Set jumpMultiplier=%.2f and maxJumpSpeed=%.2f!", newMultiplier, newMaxSpeed);
+    // Only write and log when the value isn't already set (handles scene reloads cleanly)
+    if (currentMultiplier != newMultiplier) {
+        if (jumpMultField) il2cpp_field_set_value(playerInstance, jumpMultField, &newMultiplier);
+        if (maxSpeedField) il2cpp_field_set_value(playerInstance, maxSpeedField, &newMaxSpeed);
+        LOGI("SUCCESS: Set jumpMultiplier=%.2f and maxJumpSpeed=%.2f!", newMultiplier, newMaxSpeed);
+    }
+
     return true;
 }
 
@@ -86,14 +96,13 @@ static void ModThread() {
                 if (!handle) handle = dlopen(fullPath.c_str(), RTLD_NOW);
                 if (!handle) return;
 
-                // Wait 3 seconds for Unity scene & Player to finish spawning
                 std::this_thread::sleep_for(std::chrono::seconds(3));
 
-                for (int i = 0; i < 60; ++i) {
-                    if (ApplyPullMultiplier(handle)) return;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                bool threadAttached = false;
+                while (true) {
+                    ApplyPullMultiplier(handle, threadAttached);
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
                 }
-                return;
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
