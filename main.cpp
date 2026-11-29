@@ -125,7 +125,7 @@ static void* OpenIl2CppFromMaps() {
     while (true) {
         FILE* fp = std::fopen("/proc/self/maps", "r");
         if (fp) {
-            char line[512];
+            char line;
             while (std::fgets(line, sizeof(line), fp)) {
                 char* path = std::strstr(line, "/libil2cpp.so");
                 if (path) {
@@ -152,6 +152,9 @@ static void InitIl2CppHooks() {
         return;
     }
 
+    // Give Unity 250ms to finish il2cpp_init() before querying assemblies
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cpp, "il2cpp_domain_get");
     auto il2cpp_domain_get_assemblies = (PFN_il2cpp_domain_get_assemblies)dlsym(il2cpp, "il2cpp_domain_get_assemblies");
     auto il2cpp_assembly_get_image = (PFN_il2cpp_assembly_get_image)dlsym(il2cpp, "il2cpp_assembly_get_image");
@@ -166,12 +169,16 @@ static void InitIl2CppHooks() {
     }
 
     void* domain = nullptr;
-    size_t count = 0;
-    void** assemblies = nullptr;
-    while (count == 0) {
-        domain = il2cpp_domain_get();
-        if (domain) assemblies = il2cpp_domain_get_assemblies(domain, &count);
+    while (!(domain = il2cpp_domain_get())) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    size_t count = 0;
+    void** assemblies = il2cpp_domain_get_assemblies(domain, &count);
+    if (!assemblies || count == 0) {
+        LOGI("No IL2CPP assemblies found");
+        return;
     }
 
     LOGI("IL2CPP ready with %zu assemblies", count);
