@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -19,7 +20,6 @@ struct Vector3 {
     float x, y, z;
 };
 
-// Live ADB property helper: adb shell setprop debug.monke.pull 1.7
 static float GetPropFloat(const char* name, float fallback) {
     char prop[PROP_VALUE_MAX] = {0};
     if (__system_property_get(name, prop) > 0) {
@@ -65,9 +65,7 @@ static void Hook_Player_LateUpdate(void* instance) {
 
     if (!instance || !fn_get_velocity || !fn_set_velocity || !fn_il2cpp_field_get_value) return;
 
-    // 1.0f = normal Gorilla Tag physics; 1.6f = 60% stronger pull/launch off surfaces
     float pullMult = GetPropFloat("debug.monke.pull", 1.6f);
-    // Optional: set debug.monke.both 1.0 to boost both hands instead of just left hand
     bool boostBothHands = GetPropFloat("debug.monke.both", 0.0f) >= 0.5f;
 
     bool leftTouching = false;
@@ -80,7 +78,6 @@ static void Hook_Player_LateUpdate(void* instance) {
         fn_il2cpp_field_get_value(instance, field_wasRightHandTouching, &rightTouching);
     }
 
-    // Trigger only on the exact frame the hand releases from a surface
     bool leftReleased = (prevLeftTouching && !leftTouching);
     bool rightReleased = (boostBothHands && prevRightTouching && !rightTouching);
 
@@ -94,7 +91,6 @@ static void Hook_Player_LateUpdate(void* instance) {
         }
         if (rb) {
             Vector3 vel = fn_get_velocity(rb);
-            // Boost horizontal speed fully, and slightly damp vertical boost so you don't fly into orbit
             float yMult = 1.0f + (pullMult - 1.0f) * 0.65f;
             vel.x *= pullMult;
             vel.y *= yMult;
@@ -124,11 +120,36 @@ static void Hook_Application_Quit(int exitCode) {
 static void Hook_Application_Quit_0() {
     LOGI("Blocked Application.Quit() from closing the game!");
 }
+
+static void* OpenIl2CppFromMaps() {
+    while (true) {
+        FILE* fp = std::fopen("/proc/self/maps", "r");
+        if (fp) {
+            char line[512];
+            while (std::fgets(line, sizeof(line), fp)) {
+                char* path = std::strstr(line, "/libil2cpp.so");
+                if (path) {
+                    char* start = path;
+                    while (start > line && *(start - 1) != ' ') --start;
+                    char* nl = std::strchr(start, '\n');
+                    if (nl) *nl = '\0';
+                    std::fclose(fp);
+                    LOGI("Found libil2cpp at: %s", start);
+                    void* handle = dlopen(start, RTLD_NOLOAD | RTLD_NOW);
+                    if (!handle) handle = dlopen(start, RTLD_NOW);
+                    return handle;
+                }
+            }
+            std::fclose(fp);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
 static void InitIl2CppHooks() {
-    void* il2cpp = nullptr;
-    while (!il2cpp) {
-        il2cpp = dlopen("libil2cpp.so", RTLD_NOLOAD);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    void* il2cpp = OpenIl2CppFromMaps();
+    if (!il2cpp) {
+        LOGI("dlopen failed for libil2cpp.so: %s", dlerror());
+        return;
     }
 
     auto il2cpp_domain_get = (PFN_il2cpp_domain_get)dlsym(il2cpp, "il2cpp_domain_get");
@@ -152,6 +173,8 @@ static void InitIl2CppHooks() {
         if (domain) assemblies = il2cpp_domain_get_assemblies(domain, &count);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+
+    LOGI("IL2CPP ready with %zu assemblies", count);
 
     void* appClass = nullptr;
     void* playerClass = nullptr;
@@ -193,6 +216,8 @@ static void InitIl2CppHooks() {
         if (PatchMethodPointer(lateUpdate, (void*)Hook_Player_LateUpdate, (void**)&orig_Player_LateUpdate)) {
             LOGI("SUCCESS: Left-Hand Surface-Release Pull Boost active!");
         }
+    } else {
+        LOGI("Warning: GorillaLocomotion.Player not found");
     }
 }
 
