@@ -1,0 +1,39 @@
+name: Patch Prism Tag APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf zipalign apksigner unzip zip
+
+      - name: Unpack, inject .so, and repack
+        run: |
+          mkdir unpacked
+          unzip -q base.apk -d unpacked
+
+          cp libVkLayer_CUSTOM_hook.so unpacked/lib/arm64-v8a/
+          patchelf --add-needed libVkLayer_CUSTOM_hook.so unpacked/lib/arm64-v8a/libmain.so
+
+          cd unpacked
+          zip -0 -r ../patched_unaligned.apk .
+          cd ..
+
+      - name: Zipalign and Sign
+        run: |
+          zipalign -p -f -v 4 patched_unaligned.apk patched_aligned.apk
+          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          apksigner sign --ks debug.keystore --ks-pass pass:android --out prismtag_modded.apk patched_aligned.apk
+
+      - name: Upload Modded APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismtag_modded
+          path: prismtag_modded.apk
